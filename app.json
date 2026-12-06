@@ -1,0 +1,19 @@
+{
+  "expo": {
+    "name": "AI Jadi Business Agent",
+    "slug": "ai-jadi-agent",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "scheme": "aijadi",
+    "android": {
+      "adaptiveIcon": {
+        "backgroundColor": "#1E1E2D"
+      },
+      "package": "com.hadimeftahi.aijadiagent"
+    },
+    "plugins": [
+      "expo-router"
+    ]
+  }
+}
