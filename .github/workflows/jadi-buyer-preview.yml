@@ -1,0 +1,226 @@
+name: Build Jadi buyer preview APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Stage buyer preview (only on this runner)
+        run: |
+          git apply <<'JADI_PREVIEW_PATCH'
+          diff --git a/app/(tabs)/_layout.tsx b/app/(tabs)/_layout.tsx
+          index 3418a0d..fbfe37c 100644
+          --- a/app/(tabs)/_layout.tsx
+          +++ b/app/(tabs)/_layout.tsx
+          @@ -13,6 +13,7 @@ export default function TabLayout() {
+                 }}
+               >
+                 <Tabs.Screen name="index" options={{ title: 'خانه' }} />
+          +      <Tabs.Screen name="buyers" options={{ title: 'خریدار' }} />
+                 <Tabs.Screen name="products" options={{ title: 'محصولات' }} />
+                 <Tabs.Screen name="ideas" options={{ title: 'ایده‌ها' }} />
+                 <Tabs.Screen name="leads" options={{ title: 'مشتریان' }} />
+          diff --git a/app/(tabs)/buyers.tsx b/app/(tabs)/buyers.tsx
+          new file mode 100644
+          index 0000000..bc56c91
+          --- /dev/null
+          +++ b/app/(tabs)/buyers.tsx
+          @@ -0,0 +1,136 @@
+          +import React, { useEffect, useRef, useState } from 'react';
+          +import { Alert, Button, Linking, ScrollView, Share, StyleSheet, Text, TextInput, View } from 'react-native';
+          +import * as Clipboard from 'expo-clipboard';
+          +import * as Print from 'expo-print';
+          +import { getDb } from '../../lib/db';
+          +import { type BuyerSearch, parseResults, printableReport, resultLabel, resultReport } from '../../lib/buyer-report';
+          +
+          +const configuredService = process.env.EXPO_PUBLIC_JADI_SEARCH_URL?.trim().replace(/\/$/, '');
+          +const service = configuredService && /^https:\/\/[^/?#\s]+(?:\/[^?#\s]*)?$/i.test(configuredService) ? configuredService : undefined;
+          +type HistoryRow = { id: number; payload: string };
+          +async function openHistory() {
+          +  const db = await getDb();
+          +  await db.execAsync('CREATE TABLE IF NOT EXISTS buyer_searches (id INTEGER PRIMARY KEY AUTOINCREMENT, payload TEXT NOT NULL)');
+          +  return db;
+          +}
+          +
+          +export default function BuyerScreen() {
+          +  const [product, setProduct] = useState('');
+          +  const [region, setRegion] = useState('');
+          +  const [active, setActive] = useState<BuyerSearch | null>(null);
+          +  const [history, setHistory] = useState<HistoryRow[]>([]);
+          +  const [error, setError] = useState('');
+          +  const [busy, setBusy] = useState(false);
+          +  const [notice, setNotice] = useState('');
+          +  const running = useRef(false);
+          +
+          +  async function loadHistory() {
+          +    const db = await openHistory();
+          +    setHistory(await db.getAllAsync<HistoryRow>('SELECT id, payload FROM buyer_searches ORDER BY id DESC LIMIT 50'));
+          +  }
+          +  useEffect(() => { void loadHistory().catch(() => setNotice('تاریخچه خوانده نشد.')); }, []);
+          +
+          +  async function openLink(url: string) {
+          +    try { await Linking.openURL(url); }
+          +    catch { Alert.alert('صفحه باز نشد', 'اتصال اینترنت و مرورگر گوشی را بررسی کن.'); }
+          +  }
+          +
+          +  async function browse(kind: 'demand' | 'possible') {
+          +    if (!product.trim()) { setError('نام کالا را وارد کن.'); return; }
+          +    setError('');
+          +    const intent = kind === 'demand' ? 'درخواست خرید' : 'شرکت مصرف‌کننده';
+          +    await openLink(`https://www.google.com/search?q=${encodeURIComponent(`${intent} ${product.trim()} ${region.trim()}`)}`);
+          +  }
+          +
+          +  async function runSearch() {
+          +    if (running.current) return;
+          +    const p = product.trim(), r = region.trim();
+          +    if (!p) { setError('نام کالا را وارد کن.'); return; }
+          +    setError(''); setNotice(''); setActive(null);
+          +    if (!service) {
+          +      await browse('demand');
+          +      return;
+          +    }
+          +    running.current = true;
+          +    setBusy(true);
+          +    const abort = new AbortController();
+          +    const timer = setTimeout(() => abort.abort(), 18000);
+          +    try {
+          +      const response = await fetch(`${service}/buyer-search?product=${encodeURIComponent(p)}&region=${encodeURIComponent(r)}`, { signal: abort.signal });
+          +      if (!response.ok) throw new Error('search failed');
+          +      const body = await response.json();
+          +      const search = { product: p, region: r, attemptedAt: new Date().toISOString(), results: parseResults(body.results) };
+          +      setActive(search);
+          +      try {
+          +        const db = await openHistory();
+          +        await db.runAsync('INSERT INTO buyer_searches (payload) VALUES (?)', [JSON.stringify(search)]);
+          +        await loadHistory();
+          +      } catch { setNotice('نتایج نمایش داده شد، ولی در تاریخچه ذخیره نشد.'); }
+          +    } catch { setError('جست‌وجو انجام نشد. کمی بعد دوباره امتحان کن.'); }
+          +    finally { clearTimeout(timer); running.current = false; setBusy(false); }
+          +  }
+          +
+          +  function fromHistory(row: HistoryRow) {
+          +    try {
+          +      const saved = JSON.parse(row.payload) as BuyerSearch;
+          +      setActive(saved); setProduct(saved.product); setRegion(saved.region); setNotice('نتایج ذخیره‌شده'); setError('');
+          +    } catch { setNotice('این جست‌وجوی ذخیره‌شده خوانده نشد.'); }
+          +  }
+          +
+          +  async function output(search: BuyerSearch, action: 'copy' | 'share' | 'print') {
+          +    try {
+          +      if (action === 'print') await Print.printAsync({ html: printableReport(search) });
+          +      else if (action === 'share') await Share.share({ message: resultReport(search) });
+          +      else { await Clipboard.setStringAsync(resultReport(search)); setNotice('متن نتایج کپی شد.'); }
+          +    } catch { Alert.alert('خروجی آماده نشد', 'می‌توانی روش دیگری را امتحان کنی.'); }
+          +  }
+          +
+          +  return (
+          +    <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={s.page}>
+          +      <Text accessibilityRole="header" style={s.heading}>یافتن خریدار</Text>
+          +      <Text style={s.text}>سرنخ فروش برای کالا پیدا کن. قبل از تماس، تاریخ و اعتبار منبع را بررسی کن.</Text>
+          +      <TextInput accessibilityLabel="نام کالا" placeholder="نام کالا؛ مثلاً پمپ آب صنعتی" placeholderTextColor="#94a3b8" value={product} onChangeText={setProduct} maxLength={100} editable={!busy} style={s.input} />
+          +      <TextInput accessibilityLabel="محدودهٔ فروش" placeholder="شهر یا محدودهٔ فروش (اختیاری)" placeholderTextColor="#94a3b8" value={region} onChangeText={setRegion} maxLength={70} editable={!busy} style={s.input} />
+          +      {!service && <Text style={s.text}>سرویس داخل برنامه هنوز متصل نیست. فعلاً جست‌وجو در مرورگر باز می‌شود و نتایج مرورگر وارد جادی نمی‌شوند.</Text>}
+          +      <Button title={busy ? 'در حال جست‌وجو…' : service ? 'جست‌وجوی خریدار' : 'درخواست‌های خرید در مرورگر'} disabled={busy} onPress={() => void runSearch()} />
+          +      {!service && <Button title="خریداران احتمالی در مرورگر" onPress={() => void browse('possible')} />}
+          +      {!!error && <Text accessibilityRole="alert" style={s.error}>{error}</Text>}
+          +      {!!notice && <Text accessibilityLiveRegion="polite" style={s.text}>{notice}</Text>}
+          +      {active && <>
+          +        <Text accessibilityRole="header" style={s.heading}>نتایج: {active.product}</Text>
+          +        {!active.results.length ? <Text style={s.text}>در این جست‌وجو سرنخی پیدا نشد. نام کالا یا محدوده را تغییر بده.</Text> : <>
+          +          <View style={s.actions}>
+          +            <Button title="کپی فهرست" onPress={() => void output(active, 'copy')} />
+          +            <Button title="اشتراک‌گذاری" onPress={() => void output(active, 'share')} />
+          +            <Button title="چاپ / PDF" onPress={() => void output(active, 'print')} />
+          +          </View>
+          +          {active.results.map((item, i) => <View key={item.url} style={s.card}>
+          +            <Text style={s.heading}>{(i + 1).toLocaleString('fa-IR')}. {item.title}</Text>
+          +            <Text style={s.tag}>{resultLabel(item.kind)}</Text>
+          +            {!!item.snippet && <Text style={s.text}>{item.snippet}</Text>}
+          +            <Button title="باز کردن منبع" onPress={() => void openLink(item.url)} />
+          +            <Button title="کپی این نتیجه" onPress={() => void output({ ...active, results: [item] }, 'copy')} />
+          +          </View>)}
+          +        </>}
+          +      </>}
+          +      <Text accessibilityRole="header" style={s.heading}>جست‌وجوهای قبلی</Text>
+          +      {!history.length && <Text style={s.text}>هنوز جست‌وجویی در جادی ذخیره نشده.</Text>}
+          +      {history.map(row => {
+          +        let saved: BuyerSearch;
+          +        try { saved = JSON.parse(row.payload); } catch { return null; }
+          +        return <Button key={row.id} disabled={busy} title={`${saved.product}${saved.region ? ` — ${saved.region}` : ''} · ${new Date(saved.attemptedAt).toLocaleString('fa-IR')}`} onPress={() => fromHistory(row)} />;
+          +      })}
+          +    </ScrollView>
+          +  );
+          +}
+          +
+          +const s = StyleSheet.create({
+          +  page: { flexGrow: 1, padding: 16, paddingBottom: 28, gap: 10, backgroundColor: '#020617' },
+          +  input: { minHeight: 48, borderRadius: 8, padding: 10, color: '#fff', backgroundColor: '#0f172a', textAlign: 'right', fontSize: 16 },
+          +  heading: { fontSize: 18, fontWeight: 'bold', color: '#fff', textAlign: 'right' },
+          +  text: { color: '#cbd5e1', textAlign: 'right' },
+          +  tag: { color: '#7dd3fc', textAlign: 'right' },
+          +  error: { color: '#fca5a5', textAlign: 'right' },
+          +  card: { backgroundColor: '#0f172a', padding: 12, borderRadius: 8, gap: 8 },
+          +  actions: { flexDirection: 'row-reverse', flexWrap: 'wrap', gap: 6 },
+          +});
+          diff --git a/lib/buyer-report.ts b/lib/buyer-report.ts
+          new file mode 100644
+          index 0000000..34bd693
+          --- /dev/null
+          +++ b/lib/buyer-report.ts
+          @@ -0,0 +1,27 @@
+          +export type SearchKind = 'demand' | 'possible';
+          +export type BuyerResult = { title: string; url: string; snippet: string; kind: SearchKind };
+          +export type BuyerSearch = { product: string; region: string; attemptedAt: string; results: BuyerResult[] };
+          +const labels = { demand: 'سرنخ درخواست خرید — نیازمند بررسی', possible: 'خریدار احتمالی — تأییدنشده' };
+          +export const resultLabel = (kind: SearchKind) => labels[kind];
+          +
+          +export function parseResults(value: unknown): BuyerResult[] {
+          +  if (!Array.isArray(value)) throw new Error('invalid response');
+          +  const results: BuyerResult[] = [];
+          +  const urls = new Set<string>();
+          +  for (const entry of value.slice(0, 30)) {
+          +    if (!entry || typeof entry.title !== 'string' || !entry.title.trim() || typeof entry.url !== 'string' || !/^https?:\/\/[^\s/]+/i.test(entry.url) || (entry.kind !== 'demand' && entry.kind !== 'possible') || urls.has(entry.url)) continue;
+          +    urls.add(entry.url);
+          +    results.push({ title: entry.title.slice(0, 300), url: entry.url, snippet: typeof entry.snippet === 'string' ? entry.snippet.slice(0, 600) : '', kind: entry.kind });
+          +  }
+          +  return results;
+          +}
+          +
+          +export function resultReport(search: BuyerSearch) {
+          +  const title = ['نتایج جست‌وجوی خریدار', `کالا: ${search.product}`, `محدوده: ${search.region || 'تعیین نشده'}`, `زمان جست‌وجو: ${new Date(search.attemptedAt).toLocaleString('fa-IR')}`, 'نتایج سرنخ‌اند و پیش از تماس باید بررسی شوند.'];
+          +  return title.join('\n') + '\n\n' + search.results.map((r, i) => `${(i + 1).toLocaleString('fa-IR')}. ${r.title}\n${resultLabel(r.kind)}\n${r.snippet ? r.snippet + '\n' : ''}منبع: ${r.url}`).join('\n\n');
+          +}
+          +
+          +export function printableReport(search: BuyerSearch) {
+          +  const escaped = resultReport(search).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch] ?? ch));
+          +  return `<!DOCTYPE html><html lang="fa" dir="rtl"><head><meta charset="UTF-8"><title>نتایج جست‌وجوی جادی</title><style>body{font:14px sans-serif;line-height:1.8;margin:24px;white-space:pre-wrap;overflow-wrap:anywhere}</style></head><body>${escaped}</body></html>`;
+          +}
+          diff --git a/package.json b/package.json
+          index 6e0bfdd..cdf08c1 100644
+          --- a/package.json
+          +++ b/package.json
+          @@ -9,15 +9,17 @@
+               "web": "expo start --web"
+             },
+             "dependencies": {
+          +    "@expo/vector-icons": "^14.0.0",
+               "expo": "~51.0.0",
+          +    "expo-clipboard": "~6.0.3",
+               "expo-constants": "~16.0.2",
+               "expo-linking": "~6.3.1",
+          +    "expo-print": "~13.0.1",
+          
