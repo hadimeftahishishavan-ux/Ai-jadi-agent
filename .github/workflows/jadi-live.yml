@@ -29,8 +29,8 @@ jobs:
           java-version: '17'
       - name: Verify and load updated Jadi source
         run: |
-          echo 'bbbd9ea90eb319a61a4609144910658f54232098d56a3de6df7a5ac73de3e9e7  jadi-live-source-v2.zip' | sha256sum --check
-          unzip -oq jadi-live-source-v2.zip 'app/*' 'components/*' 'lib/*' 'server/*' app.json package.json tsconfig.json
+          echo 'bf0193c988e70fc0a716048a83ed9a7a62b594017cb7a21036d7631012d4269c  jadi-live-source-v3.zip' | sha256sum --check
+          unzip -oq jadi-live-source-v3.zip 'app/*' 'components/*' 'lib/*' 'server/*' app.json package.json tsconfig.json
       - name: Verify app logic
         run: node --test lib/voice-command.test.mjs lib/buyer-report.test.mjs server/search.test.mjs
       - name: Verify live buyer search
