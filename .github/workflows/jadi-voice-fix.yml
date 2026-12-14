@@ -93,6 +93,13 @@ jobs:
           PATCH
           git apply --check "$RUNNER_TEMP/jadi-voice.patch"
           git apply "$RUNNER_TEMP/jadi-voice.patch"
+          node <<'NODE'
+          const fs = require('node:fs');
+          const config = JSON.parse(fs.readFileSync('app.json', 'utf8'));
+          const android = config.expo.android;
+          android.permissions = [...new Set([...android.permissions, 'android.permission.RECORD_AUDIO'])];
+          fs.writeFileSync('app.json', JSON.stringify(config, null, 2) + '\n');
+          NODE
       - run: npm install --legacy-peer-deps --no-audit --no-fund
       - run: node --test lib/voice-command.test.mjs lib/buyer-report.test.mjs server/search.test.mjs
       - run: npx tsc --noEmit --module esnext
@@ -107,29 +114,52 @@ jobs:
           github-token: ${{ github.token }}
           path: previous-jadi-apk
       - name: Verify the in-place update and microphone permission
+        shell: bash
         run: |
+          fail() { echo "::error::$*"; exit 1; }
           shopt -s nullglob globstar
           old=(previous-jadi-apk/**/*.apk)
           new=(android/app/build/outputs/apk/release/*.apk)
-          test "${#old[@]}" -eq 1
-          test "${#new[@]}" -eq 1
-          sdk_tools=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
-          test -x "$sdk_tools"
+          [[ ${#old[@]} -eq 1 ]] || fail "Expected one previous APK; found ${#old[@]}"
+          [[ ${#new[@]} -eq 1 ]] || fail "Expected one new APK; found ${#new[@]}"
+          tools=''
+          while IFS= read -r dir; do
+            if [[ -x "$dir/apksigner" && -x "$dir/aapt2" ]]; then
+              tools="$dir"
+              break
+            fi
+          done < <(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -Vr)
+          [[ -n "$tools" ]] || fail 'Android build tools not found'
+          echo "Using Android build tools ${tools##*/}"
           tmp="$RUNNER_TEMP"
-          "$sdk_tools" verify --print-certs "${old[0]}" > "$tmp/old-signature"
-          "$sdk_tools" verify --print-certs "${new[0]}" > "$tmp/new-signature"
-          grep -E '^Signer #[0-9]+ certificate SHA-256 digest:' "$tmp/old-signature" > "$tmp/old-cert"
-          grep -E '^Signer #[0-9]+ certificate SHA-256 digest:' "$tmp/new-signature" > "$tmp/new-cert"
-          diff -u "$tmp/old-cert" "$tmp/new-cert"
-          aapt="${sdk_tools%/*}/aapt"
-          "$aapt" dump badging "${old[0]}" > "$tmp/old-badging"
-          "$aapt" dump badging "${new[0]}" > "$tmp/new-badging"
-          old_package=$(awk -F"'" '/^package:/{print $2; exit}' "$tmp/old-badging")
-          new_package=$(awk -F"'" '/^package:/{print $2; exit}' "$tmp/new-badging")
-          test "$old_package" = 'com.hadimeftahi.aijadiagent'
-          test "$old_package" = "$new_package"
-          "$aapt" dump permissions "${new[0]}" > "$tmp/new-permissions"
-          grep -q 'android.permission.RECORD_AUDIO' "$tmp/new-permissions"
+          inspect_apk() {
+            local apk="$1" label="$2"
+            echo "Checking $label APK: $apk"
+            "$tools/apksigner" verify --print-certs "$apk" > "$tmp/$label-signature" || fail "Could not verify the $label APK signature"
+            # Accept both the single-signer and the numbered signer output formats.
+            awk -F ': ' '/^[[:space:]]*Signer([[:space:]]+#[0-9]+)?[[:space:]]+certificate SHA-256 digest:/ && $2 ~ /^[[:xdigit:]]+$/ && length($2) == 64 {print tolower($2)}' "$tmp/$label-signature" | sort -u > "$tmp/$label-cert"
+            if [[ ! -s "$tmp/$label-cert" ]]; then
+              cat "$tmp/$label-signature"
+              fail "Could not read the verified $label signing certificate"
+            fi
+            "$tools/aapt2" dump badging "$apk" > "$tmp/$label-badging" || fail "Could not inspect the $label package metadata"
+          }
+          inspect_apk "${old[0]}" old
+          inspect_apk "${new[0]}" new
+          diff -u "$tmp/old-cert" "$tmp/new-cert" || fail 'Signing certificate changed; not an in-place update'
+          echo 'Signing certificate matches'
+          expected='com.hadimeftahi.aijadiagent'
+          for label in old new; do
+            package_info=$(awk '/^package: / {print; exit}' "$tmp/$label-badging")
+            echo "$label: $package_info"
+            [[ $package_info =~ name=\'([^\']+)\' && ${BASH_REMATCH[1]} == "$expected" ]] || fail "Unexpected $label package ID"
+            [[ $package_info =~ versionCode=\'([0-9]+)\' ]] || fail "Could not read the $label version code"
+            printf -v "${label}_version" '%s' "${BASH_REMATCH[1]}"
+          done
+          (( 10#$new_version >= 10#$old_version )) || fail 'New APK version code is older than the installed build'
+          "$tools/aapt2" dump permissions "${new[0]}" > "$tmp/new-permissions" || fail 'Could not inspect APK permissions'
+          grep -Eq "^uses-permission: name='android\.permission\.RECORD_AUDIO'([[:space:]]|$)" "$tmp/new-permissions" || fail 'Microphone permission missing from new APK'
+          echo 'Update compatibility and microphone permission verified'
       - uses: actions/upload-artifact@v4
         with:
           name: jadi-voice-preview-apk
