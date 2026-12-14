@@ -1,0 +1,137 @@
+name: Build Jadi voice fix APK
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/jadi-voice-fix.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CI: '1'
+      EXPO_PUBLIC_JADI_SEARCH_URL: ${{ vars.JADI_SEARCH_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Load the previous source and apply only the voice fix
+        run: |
+          echo 'bf0193c988e70fc0a716048a83ed9a7a62b594017cb7a21036d7631012d4269c  jadi-live-source-v3.zip' | sha256sum --check
+          unzip -oq jadi-live-source-v3.zip 'app/*' 'components/*' 'lib/*' 'server/*' app.json package.json tsconfig.json
+          base64 -d <<'PATCH' | gzip -dc > "$RUNNER_TEMP/jadi-voice.patch"
+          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
+          PATCH
+          git apply --check "$RUNNER_TEMP/jadi-voice.patch"
+          git apply "$RUNNER_TEMP/jadi-voice.patch"
+      - run: npm install --legacy-peer-deps --no-audit --no-fund
+      - run: node --test lib/voice-command.test.mjs lib/buyer-report.test.mjs server/search.test.mjs
+      - run: npx tsc --noEmit --module esnext
+      - run: npx expo prebuild --platform android --no-install
+      - run: bash ./gradlew assembleRelease --no-daemon
+        working-directory: android
+      - name: Download the APK from the previous successful build
+        uses: actions/download-artifact@v4
+        with:
+          name: jadi-preview-apk
+          run-id: 49296167794
+          github-token: ${{ github.token }}
+          path: previous-jadi-apk
+      - name: Verify the in-place update and microphone permission
+        run: |
+          shopt -s nullglob globstar
+          old=(previous-jadi-apk/**/*.apk)
+          new=(android/app/build/outputs/apk/release/*.apk)
+          test "${#old[@]}" -eq 1
+          test "${#new[@]}" -eq 1
+          sdk_tools=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
+          test -x "$sdk_tools"
+          tmp="$RUNNER_TEMP"
+          "$sdk_tools" verify --print-certs "${old[0]}" > "$tmp/old-signature"
+          "$sdk_tools" verify --print-certs "${new[0]}" > "$tmp/new-signature"
+          grep -E '^Signer #[0-9]+ certificate SHA-256 digest:' "$tmp/old-signature" > "$tmp/old-cert"
+          grep -E '^Signer #[0-9]+ certificate SHA-256 digest:' "$tmp/new-signature" > "$tmp/new-cert"
+          diff -u "$tmp/old-cert" "$tmp/new-cert"
+          aapt="${sdk_tools%/*}/aapt"
+          "$aapt" dump badging "${old[0]}" > "$tmp/old-badging"
+          "$aapt" dump badging "${new[0]}" > "$tmp/new-badging"
+          old_package=$(awk -F"'" '/^package:/{print $2; exit}' "$tmp/old-badging")
+          new_package=$(awk -F"'" '/^package:/{print $2; exit}' "$tmp/new-badging")
+          test "$old_package" = 'com.hadimeftahi.aijadiagent'
+          test "$old_package" = "$new_package"
+          "$aapt" dump permissions "${new[0]}" > "$tmp/new-permissions"
+          grep -q 'android.permission.RECORD_AUDIO' "$tmp/new-permissions"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jadi-voice-preview-apk
+          path: android/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
