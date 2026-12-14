@@ -37,7 +37,8 @@ jobs:
         if: ${{ inputs.live }}
         run: node server/check-live.mjs
       - run: npm install --legacy-peer-deps --no-audit --no-fund
-      - run: npx tsc --noEmit
+      - run: npx tsc --noEmit --module esnext
+      
       - run: npx expo prebuild --platform android --no-install
       - run: bash ./gradlew assembleRelease --no-daemon
         working-directory: android
