@@ -124,7 +124,7 @@ jobs:
           [[ ${#new[@]} -eq 1 ]] || fail "Expected one new APK; found ${#new[@]}"
           tools=''
           while IFS= read -r dir; do
-            if [[ -x "$dir/apksigner" && -x "$dir/aapt2" ]]; then
+            if [[ -f "$dir/lib/apksigner.jar" && -x "$dir/aapt2" && ${dir##*/} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
               tools="$dir"
               break
             fi
@@ -132,22 +132,37 @@ jobs:
           [[ -n "$tools" ]] || fail 'Android build tools not found'
           echo "Using Android build tools ${tools##*/}"
           tmp="$RUNNER_TEMP"
-          inspect_apk() {
-            local apk="$1" label="$2"
-            echo "Checking $label APK: $apk"
-            "$tools/apksigner" verify --print-certs "$apk" > "$tmp/$label-signature" || fail "Could not verify the $label APK signature"
-            # Accept both the single-signer and the numbered signer output formats.
-            awk -F ': ' '/^[[:space:]]*Signer([[:space:]]+#[0-9]+)?[[:space:]]+certificate SHA-256 digest:/ && $2 ~ /^[[:xdigit:]]+$/ && length($2) == 64 {print tolower($2)}' "$tmp/$label-signature" | sort -u > "$tmp/$label-cert"
-            if [[ ! -s "$tmp/$label-cert" ]]; then
-              cat "$tmp/$label-signature"
-              fail "Could not read the verified $label signing certificate"
-            fi
-            "$tools/aapt2" dump badging "$apk" > "$tmp/$label-badging" || fail "Could not inspect the $label package metadata"
+          # Read actual signer certificates from Android's verifier, not its console text.
+          cat > "$tmp/CompareApkSigners.java" <<'JAVA'
+          import com.android.apksig.ApkVerifier;
+          import java.io.File;
+          import java.security.cert.X509Certificate;
+          import java.util.List;
+
+          class CompareApkSigners {
+              static X509Certificate signer(String path, String label) throws Exception {
+                  var result = new ApkVerifier.Builder(new File(path)).build().verify();
+                  if (!result.isVerified()) {
+                      throw new IllegalStateException("Invalid " + label + " APK signature: " + result.getErrors());
+                  }
+                  List<X509Certificate> certs = result.getSignerCertificates();
+                  if (certs.size() != 1 || result.isVerifiedUsingV31Scheme()) {
+                      throw new IllegalStateException("Unexpected signing configuration in " + label + " APK");
+                  }
+                  return certs.get(0);
+              }
+
+              public static void main(String[] args) throws Exception {
+                  if (!signer(args[0], "previous").equals(signer(args[1], "new"))) {
+                      throw new IllegalStateException("Signing certificate changed; not an in-place update");
+                  }
+                  System.out.println("Signing certificate matches");
+              }
           }
-          inspect_apk "${old[0]}" old
-          inspect_apk "${new[0]}" new
-          diff -u "$tmp/old-cert" "$tmp/new-cert" || fail 'Signing certificate changed; not an in-place update'
-          echo 'Signing certificate matches'
+          JAVA
+          java --class-path "$tools/lib/apksigner.jar" "$tmp/CompareApkSigners.java" "${old[0]}" "${new[0]}" || fail 'APK signing verification failed; see the error above'
+          "$tools/aapt2" dump badging "${old[0]}" > "$tmp/old-badging" || fail 'Could not inspect the previous APK metadata'
+          "$tools/aapt2" dump badging "${new[0]}" > "$tmp/new-badging" || fail 'Could not inspect the new APK metadata'
           expected='com.hadimeftahi.aijadiagent'
           for label in old new; do
             package_info=$(awk '/^package: / {print; exit}' "$tmp/$label-badging")
@@ -157,8 +172,7 @@ jobs:
             printf -v "${label}_version" '%s' "${BASH_REMATCH[1]}"
           done
           (( 10#$new_version >= 10#$old_version )) || fail 'New APK version code is older than the installed build'
-          "$tools/aapt2" dump permissions "${new[0]}" > "$tmp/new-permissions" || fail 'Could not inspect APK permissions'
-          grep -Eq "^uses-permission: name='android\.permission\.RECORD_AUDIO'([[:space:]]|$)" "$tmp/new-permissions" || fail 'Microphone permission missing from new APK'
+          grep -Eq "^uses-permission: name='android\.permission\.RECORD_AUDIO'[[:space:]]*$" "$tmp/new-badging" || fail 'Unrestricted microphone permission missing from new APK'
           echo 'Update compatibility and microphone permission verified'
       - uses: actions/upload-artifact@v4
         with:
