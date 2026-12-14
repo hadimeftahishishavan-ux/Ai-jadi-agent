@@ -93,24 +93,286 @@ jobs:
           PATCH
           git apply --check "$RUNNER_TEMP/jadi-voice.patch"
           git apply "$RUNNER_TEMP/jadi-voice.patch"
+          git apply - <<'INPUT_AUDIO_PATCH'
+          diff --git a/components/jadi-speech.ts b/components/jadi-speech.ts
+          index b5247d2..30096b8 100644
+          --- a/components/jadi-speech.ts
+          +++ b/components/jadi-speech.ts
+          @@ -1,14 +1,59 @@
+           import { Platform } from 'react-native';
+
+          -export async function say(text: string, onError?: () => void) {
+          -  if (Platform.OS !== 'android') return;
+          +type Playback = 'done' | 'stopped' | 'no-persian-voice' | 'unavailable' | 'timeout' | 'error';
+          +let generation = 0;
+          +
+          +function withTimeout<T>(task: Promise<T>, milliseconds: number, fallback: T): Promise<T> {
+          +  return new Promise((resolve, reject) => {
+          +    const timer = setTimeout(() => resolve(fallback), milliseconds);
+          +    task.then(value => { clearTimeout(timer); resolve(value); }, error => { clearTimeout(timer); reject(error); });
+          +  });
+          +}
+          +
+          +export async function say(text: string, onStart?: () => void): Promise<Playback> {
+          +  if (Platform.OS !== 'android') return 'unavailable';
+          +  const id = generation;
+             try {
+               const Speech = await import('expo-speech');
+          -    Speech.speak(text, { language: 'fa-IR', onError: () => onError?.() });
+          -  } catch { onError?.(); }
+          +    let voices = await withTimeout(Speech.getAvailableVoicesAsync(), 2500, null);
+          +    // The Android TTS service binds asynchronously on first use.
+          +    for (let i = 0; voices?.length === 0 && i < 3 && id === generation; i++) {
+          +      await new Promise(resolve => setTimeout(resolve, 350));
+          +      if (id !== generation) return 'stopped';
+          +      voices = await withTimeout(Speech.getAvailableVoicesAsync(), 2500, null);
+          +    }
+          +    if (id !== generation) return 'stopped';
+          +    if (!voices?.length) return 'unavailable';
+          +    // SDK 51 builds Locale from the whole language string; pass `fa` and an actual voice ID.
+          +    const persian = voices.filter(v => /^(fa|fas|per)(?:[-_]|$)/i.test(v.language));
+          +    const voice = persian.find(v => /^fa[-_]IR$/i.test(v.language)) ?? persian[0];
+          +    if (!voice) return 'no-persian-voice';
+          +
+          +    return await new Promise<Playback>((resolve, reject) => {
+          +      let settled = false;
+          +      const timer = setTimeout(() => finish('timeout'), 12000);
+          +      function finish(result: Playback) {
+          +        if (settled) return;
+          +        settled = true;
+          +        clearTimeout(timer);
+          +        resolve(id === generation ? result : 'stopped');
+          +      }
+          +      try {
+          +        Speech.speak(text, {
+          +          language: 'fa', voice: voice.identifier,
+          +          onStart: () => { if (!settled && id === generation) onStart?.(); },
+          +          onDone: () => finish('done'), onStopped: () => finish('stopped'), onError: () => finish('error'),
+          +        });
+          +      } catch (error) { clearTimeout(timer); reject(error); }
+          +    });
+          +  } catch (error) {
+          +    console.warn('[Jadi playback]', error instanceof Error ? error.message : String(error));
+          +    return id === generation ? 'error' : 'stopped';
+          +  }
+           }
+
+           export async function stopSpeaking() {
+          +  ++generation;
+             if (Platform.OS !== 'android') return;
+          -  try { await (await import('expo-speech')).stop(); } catch { /* Speech output must not block microphone input. */ }
+          +  try { await withTimeout((await import('expo-speech')).stop(), 500, undefined); } catch { /* A TTS failure must not block microphone input. */ }
+           }
+          diff --git a/components/jadi-voice.tsx b/components/jadi-voice.tsx
+          index 35a6d65..f7ebc83 100644
+          --- a/components/jadi-voice.tsx
+          +++ b/components/jadi-voice.tsx
+          @@ -1,5 +1,5 @@
+           import React, { useCallback, useRef, useState } from 'react';
+          -import { Button, Platform, Text, TextInput, View } from 'react-native';
+          +import { Button, Keyboard, Platform, Text, TextInput, View } from 'react-native';
+           import { useFocusEffect } from 'expo-router';
+           import { say, stopSpeaking } from './jadi-speech';
+           import { parseCommand, type VoiceCommand } from '../lib/voice-command.mjs';
+          @@ -9,6 +9,9 @@ const channel = 'jadi-followups';
+           export default function JadiVoice({ onSearch, busy }: { onSearch: (p: string, r: string) => void; busy: boolean }) {
+             const [text, setText] = useState('');
+             const [status, setStatus] = useState('');
+          +  const [playback, setPlayback] = useState('');
+          +  const testing = useRef(false);
+          +  const testId = useRef(0);
+             const [listening, setListening] = useState(false);
+             const [saving, setSaving] = useState(false);
+             const [reminder, setReminder] = useState<Extract<VoiceCommand, {kind:'reminder'}> | null>(null);
+          @@ -17,27 +20,38 @@ export default function JadiVoice({ onSearch, busy }: { onSearch: (p: string, r:
+             const savingRef = useRef(false);
+             const mic = useRef<typeof import('expo-speech-recognition') | null>(null);
+             const subscriptions = useRef<{ remove(): void }[]>([]);
+          -  useFocusEffect(useCallback(() => () => {
+          +  const micTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+          +  const releaseMic = useCallback((abort: boolean) => {
+               ++session.current;
+          -    if (active.current) {
+          -      try { mic.current?.ExpoSpeechRecognitionModule.abort(); } catch { /* The service may already have stopped. */ }
+          -    }
+          +    const wasActive = active.current;
+               active.current = false;
+          +    if (micTimer.current !== null) clearTimeout(micTimer.current);
+          +    micTimer.current = null;
+               for (const sub of subscriptions.current.splice(0)) sub.remove();
+          +    if (abort && wasActive) {
+          +      try { mic.current?.ExpoSpeechRecognitionModule.abort(); } catch { /* Already stopped. */ }
+          +    }
+               setListening(false);
+          +  }, []);
+          +
+          +  useFocusEffect(useCallback(() => () => {
+          +    releaseMic(true);
+          +    ++testId.current;
+          +    testing.current = false;
+          +    setPlayback('');
+               void stopSpeaking();
+          -  }, []));
+          +  }, [releaseMic]));
+
+             async function listen() {
+               if (active.current) {
+                 try { mic.current?.ExpoSpeechRecognitionModule.stop(); } catch {
+          -        active.current = false;
+          -        setListening(false);
+          +        releaseMic(true);
+                   setStatus('سرویس تشخیص گفتار متوقف شد. دوباره امتحان کن.');
+                 }
+                 return;
+               }
+          -    if (listening) return;
+          +    if (listening) { releaseMic(true); setStatus('گوش‌دادن متوقف شد.'); return; }
+          +    Keyboard.dismiss();
+               const id = ++session.current;
+               setListening(true);
+               try {
+          @@ -51,40 +65,61 @@ export default function JadiVoice({ onSearch, busy }: { onSearch: (p: string, r:
+                 if (!granted) { setStatus('اجازهٔ میکروفون داده نشد. می‌تونی دستور رو بنویسی.'); setListening(false); return; }
+                 await stopSpeaking();
+                 if (id !== session.current) return;
+          -      if (!subscriptions.current.length) {
+          -        subscriptions.current.push(speech.addSpeechRecognitionListener('result', ev => {
+          -          if (active.current && ev.isFinal && ev.results[0]?.transcript) {
+          -            setText(ev.results[0].transcript);
+          -            setStatus('متن رو بررسی کن و «اجرای دستور» رو بزن.');
+          -          }
+          -        }));
+          -        subscriptions.current.push(speech.addSpeechRecognitionListener('error', ev => {
+          -          if (!active.current) return;
+          -          active.current = false;
+          -          setListening(false);
+          -          setStatus(ev.error === 'no-speech' ? 'صدایی تشخیص داده نشد؛ دوباره امتحان کن.' : 'تشخیص گفتار در دسترس نیست. می‌تونی دستور رو بنویسی.');
+          -        }));
+          -        subscriptions.current.push(speech.addSpeechRecognitionListener('end', () => {
+          -          active.current = false;
+          -          setListening(false);
+          -        }));
+          -      }
+          +      subscriptions.current.push(speech.addSpeechRecognitionListener('result', ev => {
+          +        if (id === session.current && active.current && ev.isFinal && ev.results[0]?.transcript) {
+          +          setText(ev.results[0].transcript);
+          +          setStatus('متن رو بررسی کن و «اجرای دستور» رو بزن.');
+          +        }
+          +      }));
+          +      subscriptions.current.push(speech.addSpeechRecognitionListener('error', ev => {
+          +        if (id !== session.current || !active.current) return;
+          +        releaseMic(false);
+          +        setStatus(ev.error === 'no-speech' ? 'صدایی تشخیص داده نشد؛ دوباره امتحان کن.' : 'تشخیص گفتار در دسترس نیست. می‌تونی دستور رو بنویسی.');
+          +      }));
+          +      subscriptions.current.push(speech.addSpeechRecognitionListener('end', () => {
+          +        if (id === session.current) releaseMic(false);
+          +      }));
+                 active.current = true;
+                 setReminder(null);
+          -      setText('');
+                 setStatus('گوش می‌دم…');
+          +      micTimer.current = setTimeout(() => {
+          +        if (id !== session.current) return;
+          +        releaseMic(true);
+          +        setStatus('سرویس گفتار پاسخ نداد. دستور رو بنویس یا دوباره امتحان کن.');
+          +      }, 15000);
+                 Mic.start({ lang: 'fa-IR', interimResults: false, continuous: false, maxAlternatives: 1 });
+               } catch (error) {
+                 if (id !== session.current) return;
+                 console.warn('[Jadi microphone]', error instanceof Error ? error.message : String(error));
+          -      for (const sub of subscriptions.current.splice(0)) sub.remove();
+          -      active.current = false;
+          -      setListening(false);
+          +      releaseMic(true);
+                 setStatus('میکروفون یا سرویس تشخیص گفتار در دسترس نیست. می‌تونی دستور رو بنویسی.');
+               }
+             }
+
+          +  async function testPlayback() {
+          +    if (testing.current) return;
+          +    testing.current = true;
+          +    const id = ++testId.current;
+          +    if (listening) { releaseMic(true); setStatus('گوش‌دادن متوقف شد.'); }
+          +    setPlayback('در حال بررسی و پخش صدای فارسی…');
+          +    await stopSpeaking();
+          +    if (id !== testId.current) return;
+          +    const result = await say('سلام، من جادی هستم.', () => setPlayback('در حال پخش: سلام، من جادی هستم.'));
+          +    if (id !== testId.current) return;
+          +    testing.current = false;
+          +    const messages = {
+          +      done: 'موتور گفتار پخش رو کامل کرد. اگر صدا نشنیدی، بلندی صدای رسانه و اتصال بلوتوث رو بررسی کن.',
+          +      stopped: 'آزمایش پخش متوقف شد.',
+          +      'no-persian-voice': 'موتور گوشی صدای فارسی نداره. در تنظیمات «تبدیل نوشتار به گفتار»، دادهٔ صوتی فارسی رو نصب کن یا موتور پشتیبان فارسی انتخاب کن.',
+          +      unavailable: 'موتور تبدیل نوشتار به گفتار گوشی در دسترس نیست. موتور پیش‌فرض رو در تنظیمات گوشی بررسی کن.',
+          +      timeout: 'موتور گفتار به‌موقع پاسخ نداد. تنظیمات و دادهٔ صوتی فارسی موتور گفتار گوشی رو بررسی کن.',
+          +      error: 'پخش ناموفق بود. تنظیمات تبدیل نوشتار به گفتار و دادهٔ صوتی فارسی گوشی رو بررسی کن.',
+          +    };
+          +    setPlayback(messages[result]);
+          +  }
+          +
+             function execute() {
+          +    if (listening) releaseMic(true);
+               setReminder(null);
+               const command = parseCommand(text);
+               if (!command) { setStatus('این دستور یا زمانش رو نفهمیدم. از نمونه‌های بالا استفاده کن.'); return; }
+          @@ -117,12 +152,12 @@ export default function JadiVoice({ onSearch, busy }: { onSearch: (p: string, r:
+               <Text accessibilityRole="header" style={{ ...rtl, fontSize: 18, fontWeight: 'bold', color: '#fff' }}>با جادی حرف بزن</Text>
+               <Text style={rtl}>مثلاً: «برای پمپ آب در تبریز خریدار پیدا کن» یا «فردا ساعت ده صبح یادم بنداز به مشتری زنگ بزنم».</Text>
+               <Button title={listening ? 'پایان گفتار' : 'میکروفون فارسی'} disabled={busy || saving || Platform.OS !== 'android'} onPress={() => void listen()} />
+          -    <Button title="آزمایش پخش صدا" disabled={listening || Platform.OS !== 'android'} onPress={() => {
+          -      setStatus('');
+          -      void say('سلام، من جادی هستم.', () => setStatus('پخش فارسی در دسترس نیست؛ موتور تبدیل متن به گفتار گوشی را بررسی کن.'));
+          -    }} />
+          -    <TextInput style={{ ...rtl, minHeight: 48, fontSize: 16 }} value={text} onChangeText={v => { setText(v); setReminder(null); }} editable={!listening && !busy && !saving} maxLength={240} placeholder="یا دستورت رو بنویس" placeholderTextColor="#94a3b8" />
+          -    <Button title="اجرای دستور" disabled={busy || listening || saving || !text.trim()} onPress={execute} />
+          +    <Button title="آزمایش پخش صدا" disabled={Platform.OS !== 'android'} onPress={() => void testPlayback()} />
+          +    {!!playback && <Text accessibilityLiveRegion="polite" style={rtl}>{playback}</Text>}
+          +    <TextInput accessibilityLabel="نوشتن دستور" style={{ ...rtl, minHeight: 52, fontSize: 16, color: '#fff', backgroundColor: '#1e293b', borderRadius: 8, borderWidth: 1, borderColor: '#64748b', paddingHorizontal: 12 }} value={text} onFocus={() => {
+          +      if (listening) { releaseMic(true); setStatus('حالت نوشتن فعاله.'); }
+          +    }} onChangeText={v => { setText(v); setReminder(null); }} showSoftInputOnFocus returnKeyType="done" maxLength={240} placeholder="اینجا دستورت رو بنویس" placeholderTextColor="#cbd5e1" />
+          +    <Button title="اجرای دستور" disabled={busy || saving || !text.trim()} onPress={execute} />
+               {!!status && <Text accessibilityLiveRegion="polite" style={rtl}>{status}</Text>}
+               {reminder && <>
+                 <Text style={rtl}>{new Date(reminder.at).toLocaleString('fa-IR')} — {reminder.body}</Text>
+          INPUT_AUDIO_PATCH
           node <<'NODE'
           const fs = require('node:fs');
           const config = JSON.parse(fs.readFileSync('app.json', 'utf8'));
           const android = config.expo.android;
           android.permissions = [...new Set([...android.permissions, 'android.permission.RECORD_AUDIO'])];
+          android.softwareKeyboardLayoutMode = 'resize';
+          android.versionCode = 2;
           fs.writeFileSync('app.json', JSON.stringify(config, null, 2) + '\n');
           NODE
       - run: npm install --legacy-peer-deps --no-audit --no-fund
       - run: node --test lib/voice-command.test.mjs lib/buyer-report.test.mjs server/search.test.mjs
       - run: npx tsc --noEmit --module esnext
       - run: npx expo prebuild --platform android --no-install
+      - name: Make Android text-to-speech engines visible to the app
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          path = 'android/app/src/main/AndroidManifest.xml'
+          ns = 'http://schemas.android.com/apk/res/android'
+          ET.register_namespace('android', ns)
+          doc = ET.parse(path)
+          manifest = doc.getroot()
+          queries = manifest.find('queries')
+          if queries is None:
+              queries = ET.SubElement(manifest, 'queries')
+          key = '{' + ns + '}name'
+          action = 'android.intent.action.TTS_SERVICE'
+          if not any(node.get(key) == action for node in queries.findall('intent/action')):
+              ET.SubElement(ET.SubElement(queries, 'intent'), 'action', {key: action})
+          doc.write(path, encoding='utf-8', xml_declaration=True)
+          PY
       - run: bash ./gradlew assembleRelease --no-daemon
         working-directory: android
       - name: Download the APK from the previous successful build
         uses: actions/download-artifact@v4
         with:
-          name: jadi-preview-apk
-          run-id: 49296167794
+          name: jadi-voice-preview-apk
+          run-id: 49366964110
           github-token: ${{ github.token }}
           path: previous-jadi-apk
       - name: Verify the in-place update and microphone permission
@@ -171,7 +433,7 @@ jobs:
             [[ $package_info =~ versionCode=\'([0-9]+)\' ]] || fail "Could not read the $label version code"
             printf -v "${label}_version" '%s' "${BASH_REMATCH[1]}"
           done
-          (( 10#$new_version >= 10#$old_version )) || fail 'New APK version code is older than the installed build'
+          (( 10#$new_version > 10#$old_version )) || fail 'New APK version code must be higher than the previous build'
           grep -Eq "^uses-permission: name='android\.permission\.RECORD_AUDIO'[[:space:]]*$" "$tmp/new-badging" || fail 'Unrestricted microphone permission missing from new APK'
           echo 'Update compatibility and microphone permission verified'
       - uses: actions/upload-artifact@v4
